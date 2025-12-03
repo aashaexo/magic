@@ -123,10 +123,6 @@
         const state = {
             isHandDetected: false,
             clenchFactor: 0, // 0 to 1 (Open to Fist)
-            handPos: new THREE.Vector3(),
-            prevHandPos: new THREE.Vector3(),
-            handVelocity: new THREE.Vector3(),
-            windOffset: new THREE.Vector3() // Global displacement based on hand movement
         };
 
         // --- Textures Generation (Canvas API) ---
@@ -253,10 +249,20 @@
             const targetY = 0;
             const targetZ = 0;
 
-            const lerpSpeed = 0.05; // Slower for smoother "floaty" feel
-
-            // Decay wind
-            state.windOffset.multiplyScalar(0.95);
+            // Damping/Lerp factor based on clench
+            // If clench is 0 (open), we go to original pos
+            // If clench is 1 (fist), we go to target
+            
+            // We'll do a physics-like approach or simple lerp. 
+            // Simple lerp is cleaner for "come to middle and release".
+            
+            // To make it "slowly" come to middle, we use a small lerp factor each frame towards the Desired Position.
+            // Desired Position is strictly determined by clench factor between Original and Center.
+            
+            // However, user said "slowly make a fist", implying the user controls the speed by their hand.
+            // But we should add some lag so it feels fluid.
+            
+            const lerpSpeed = 0.1;
 
             const p = geometry.attributes.position.array;
             
@@ -274,14 +280,9 @@
                 const noiseY = (Math.random() - 0.5) * 2 * state.clenchFactor;
                 const noiseZ = (Math.random() - 0.5) * 2 * state.clenchFactor;
 
-                let destX = ox * (1 - state.clenchFactor) + noiseX;
-                let destY = oy * (1 - state.clenchFactor) + noiseY;
-                let destZ = oz * (1 - state.clenchFactor) + noiseZ;
-
-                // Apply wind offset (movement direction)
-                destX += state.windOffset.x;
-                destY += state.windOffset.y;
-                destZ += state.windOffset.z;
+                const destX = ox * (1 - state.clenchFactor) + noiseX;
+                const destY = oy * (1 - state.clenchFactor) + noiseY;
+                const destZ = oz * (1 - state.clenchFactor) + noiseZ;
 
                 // Move current position towards destination
                 p[i * 3] += (destX - p[i * 3]) * lerpSpeed;
@@ -308,25 +309,6 @@
                 
                 document.getElementById('hand-indicator').classList.add('active');
                 
-                // --- Position & Velocity Tracking ---
-                // Map 2D Video Coords to 3D Space (approximate frustum)
-                const x = (1.0 - landmarks[8].x) * 2 - 1; 
-                const y = -(landmarks[8].y * 2 - 1);
-                // World scale roughly 50x30
-                const targetPos = new THREE.Vector3(x * 40, y * 25, 0);
-
-                state.prevHandPos.copy(state.handPos);
-                state.handPos.lerp(targetPos, 0.5); // Smooth input
-
-                // Calculate Velocity
-                state.handVelocity.subVectors(state.handPos, state.prevHandPos);
-                
-                // Apply velocity to wind (accumulate)
-                // Multiplier determines sensitivity
-                state.windOffset.add(state.handVelocity.multiplyScalar(3.0));
-                // Cap maximum wind to prevent total chaos
-                state.windOffset.clampLength(0, 30);
-
                 // Calculate Clench Factor
                 // Metric: Average distance of fingertips to wrist
                 // Wrist: 0
