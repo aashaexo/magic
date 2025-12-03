@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Magical Air Canvas</title>
+    <style>
+        :root {
+            --ui-bg: rgba(20, 20, 30, 0.6);
+            --ui-border: rgba(255, 255, 255, 0.1);
+            --primary: #ffd700; /* Yellow */
+            --text: #ffffff;
+        }
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #050505;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            color: var(--text);
+        }
+        #canvas-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 1;
+        }
+        /* Video is processed but hidden from view, we use the 3D canvas */
+        .input_video {
+            display: none;
+        }
+        #status {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.5);
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-size: 12px;
+            pointer-events: none;
+            z-index: 5;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        
+        .indicator {
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: red;
+            box-shadow: 0 0 10px red;
+        }
+        .indicator.active {
+            background: #00ff00;
+            box-shadow: 0 0 10px #00ff00;
+        }
+        /* Loading Overlay */
+        #loading {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 100;
+            flex-direction: column;
+        }
+        .spinner {
+            width: 40px; height: 40px;
+            border: 4px solid #333;
+            border-top: 4px solid var(--primary);
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+    <!-- Loading Screen -->
+    <div id="loading">
+        <div class="spinner"></div>
+        <p style="margin-top:20px; color:#888;">Initializing Camera & AI...</p>
+    </div>
+    <!-- Hidden Video for MediaPipe -->
+    <video class="input_video"></video>
+    <!-- 3D Canvas -->
+    <div id="canvas-container"></div>
+    <!-- Status Indicator -->
+    <div id="status">
+        <div class="indicator" id="hand-indicator"></div>
+        <span id="status-text">Searching for hand...</span>
+    </div>
+
+    <!-- Scripts: Three.js and MediaPipe -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <script type="module">
+        import * as THREE from 'three';
+        import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+        // --- Configuration ---
+        const CONFIG = {
+            maxParticles: 20000, // Higher count for full screen effect
+            zDepth: 0, 
+            color: new THREE.Color('#ffd700'), // Gold/Yellow
+        };
+
+        // --- State ---
+        const state = {
+            isHandDetected: false,
+            clenchFactor: 0, // 0 to 1 (Open to Fist)
+            handPos: new THREE.Vector3(),
+            prevHandPos: new THREE.Vector3(),
+            handVelocity: new THREE.Vector3(),
+            windOffset: new THREE.Vector3() // Global displacement based on hand movement
+        };
+
+        // --- Textures Generation (Canvas API) ---
+        function createTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const cx = 32, cy = 32;
+            
+            // Simple glowy circle
+            const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, 32);
+            grad.addColorStop(0, 'rgba(255,255,220,1)');
+            grad.addColorStop(0.4, 'rgba(255,215,0,0.6)');
+            grad.addColorStop(1, 'rgba(255,215,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 64, 64);
+            
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        const particleTexture = createTexture();
+
+        // --- Three.js Setup ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+
+        // Fog for depth fading
+        scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        container.appendChild(renderer.domElement);
+
+        // --- Post Processing (Bloom) ---
+        const renderScene = new RenderPass(scene, camera);
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
+        bloomPass.threshold = 0.2;
+        bloomPass.strength = 0.8; // Reduced glow
+        bloomPass.radius = 0.5;
+
+        const composer = new EffectComposer(renderer);
+        composer.addPass(renderScene);
+        composer.addPass(bloomPass);
+
+        // --- Particle System ---
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(CONFIG.maxParticles * 3);
+        const colors = new Float32Array(CONFIG.maxParticles * 3);
+        const sizes = new Float32Array(CONFIG.maxParticles);
+        
+        // Metadata for physics
+        // We need original positions to return to
+        const originalPositions = new Float32Array(CONFIG.maxParticles * 3);
+        
+        // Initialize randomly in a volume covering the full screen
+        // Camera is at z=30, FOV=75. Visible height at z=0 is approx 46 units, width approx 80 units (16:9)
+        // We extend slightly beyond to ensure no empty edges
+        for (let i = 0; i < CONFIG.maxParticles; i++) {
+            const x = (Math.random() - 0.5) * 120; // Wider spread
+            const y = (Math.random() - 0.5) * 70;  // Taller spread
+            const z = (Math.random() - 0.5) * 40;  // Depth
+
+            positions[i * 3] = x;
+            positions[i * 3 + 1] = y;
+            positions[i * 3 + 2] = z;
+            
+            originalPositions[i * 3] = x;
+            originalPositions[i * 3 + 1] = y;
+            originalPositions[i * 3 + 2] = z;
+
+            colors[i * 3] = CONFIG.color.r;
+            colors[i * 3 + 1] = CONFIG.color.g;
+            colors[i * 3 + 2] = CONFIG.color.b;
+            
+            sizes[i] = Math.random() * 1.5 + 0.5;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+        // Shader Material
+        const material = new THREE.ShaderMaterial({
+            uniforms: {
+                pointTexture: { value: particleTexture }
+            },
+            vertexShader: `
+                attribute float size;
+                attribute vec3 color;
+                varying vec3 vColor;
+                void main() {
+                    vColor = color;
+                    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                    gl_PointSize = size * (300.0 / -mvPosition.z);
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `,
+            fragmentShader: `
+                uniform sampler2D pointTexture;
+                varying vec3 vColor;
+                void main() {
+                    gl_FragColor = vec4(vColor, 1.0);
+                    gl_FragColor = gl_FragColor * texture2D(pointTexture, gl_PointCoord);
+                    if (gl_FragColor.a < 0.05) discard;
+                }
+            `,
+            blending: THREE.AdditiveBlending,
+            depthTest: false,
+            transparent: true
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- Logic: Particle Management ---
+        function updateParticles() {
+            // Center of attraction (Screen Center)
+            const targetX = 0;
+            const targetY = 0;
+            const targetZ = 0;
+
+            const lerpSpeed = 0.05; // Slower for smoother "floaty" feel
+
+            // Decay wind
+            state.windOffset.multiplyScalar(0.95);
+
+            const p = geometry.attributes.position.array;
+            
+            for (let i = 0; i < CONFIG.maxParticles; i++) {
+                const ox = originalPositions[i * 3];
+                const oy = originalPositions[i * 3 + 1];
+                const oz = originalPositions[i * 3 + 2];
+
+                // Calculate where this particle WANTS to be based on clench
+                // Clench 1.0 -> (0,0,0)
+                // Clench 0.0 -> (ox, oy, oz)
+                
+                // Add some noise so they don't all collapse to a single singularity point perfectly (looks better)
+                const noiseX = (Math.random() - 0.5) * 2 * state.clenchFactor;
+                const noiseY = (Math.random() - 0.5) * 2 * state.clenchFactor;
+                const noiseZ = (Math.random() - 0.5) * 2 * state.clenchFactor;
+
+                let destX = ox * (1 - state.clenchFactor) + noiseX;
+                let destY = oy * (1 - state.clenchFactor) + noiseY;
+                let destZ = oz * (1 - state.clenchFactor) + noiseZ;
+
+                // Apply wind offset (movement direction)
+                destX += state.windOffset.x;
+                destY += state.windOffset.y;
+                destZ += state.windOffset.z;
+
+                // Move current position towards destination
+                p[i * 3] += (destX - p[i * 3]) * lerpSpeed;
+                p[i * 3 + 1] += (destY - p[i * 3 + 1]) * lerpSpeed;
+                p[i * 3 + 2] += (destZ - p[i * 3 + 2]) * lerpSpeed;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            
+            // Slowly rotate the whole system for ambience
+            particles.rotation.y += 0.001;
+            particles.rotation.z += 0.0005;
+        }
+
+        // --- MediaPipe Hands Setup ---
+        const videoElement = document.getElementsByClassName('input_video')[0];
+        
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                state.isHandDetected = true;
+                
+                document.getElementById('hand-indicator').classList.add('active');
+                
+                // --- Position & Velocity Tracking ---
+                // Map 2D Video Coords to 3D Space (approximate frustum)
+                const x = (1.0 - landmarks[8].x) * 2 - 1; 
+                const y = -(landmarks[8].y * 2 - 1);
+                // World scale roughly 50x30
+                const targetPos = new THREE.Vector3(x * 40, y * 25, 0);
+
+                state.prevHandPos.copy(state.handPos);
+                state.handPos.lerp(targetPos, 0.5); // Smooth input
+
+                // Calculate Velocity
+                state.handVelocity.subVectors(state.handPos, state.prevHandPos);
+                
+                // Apply velocity to wind (accumulate)
+                // Multiplier determines sensitivity
+                state.windOffset.add(state.handVelocity.multiplyScalar(3.0));
+                // Cap maximum wind to prevent total chaos
+                state.windOffset.clampLength(0, 30);
+
+                // Calculate Clench Factor
+                // Metric: Average distance of fingertips to wrist
+                // Wrist: 0
+                // Tips: 8, 12, 16, 20
+                // Thumb tip (4) usually stays out a bit more, but we can include it or check distance to index base (5)
+                
+                const wrist = landmarks[0];
+                const tips = [8, 12, 16, 20];
+                let totalDist = 0;
+                
+                tips.forEach(idx => {
+                    const tip = landmarks[idx];
+                    const d = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+                    totalDist += d;
+                });
+                const avgDist = totalDist / 4;
+                
+                // Calibration:
+                // Open hand avg dist ~ 0.4 to 0.5 (normalized coords)
+                // Fist avg dist ~ 0.15 to 0.2
+                // We want:
+                // Dist > 0.4 -> Clench = 0
+                // Dist < 0.2 -> Clench = 1
+                
+                const maxOpen = 0.45;
+                const minClosed = 0.2;
+                
+                let clench = (maxOpen - avgDist) / (maxOpen - minClosed);
+                clench = Math.max(0, Math.min(1, clench)); // Clamp 0-1
+                
+                // Smooth the transition
+                state.clenchFactor = state.clenchFactor * 0.8 + clench * 0.2;
+                
+                document.getElementById('status-text').innerText = `Tracking Hand (Clench: ${(state.clenchFactor * 100).toFixed(0)}%)`;
+
+            } else {
+                state.isHandDetected = false;
+                document.getElementById('hand-indicator').classList.remove('active');
+                document.getElementById('status-text').innerText = "Searching for hand...";
+                
+                // Slowly release if hand is lost
+                state.clenchFactor *= 0.95;
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+        cameraUtils.start();
+
+        // --- Render Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+            updateParticles();
+            composer.render();
+        }
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
